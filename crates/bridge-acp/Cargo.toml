@@ -1,0 +1,12 @@
+[package]
+name = "bridge-acp"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = "1"
+tokio = { version="1", features=["sync","io-util","process","time","macros","rt"] }
+
+[dev-dependencies]
+tokio = {version="1",features=["test-util"]}
