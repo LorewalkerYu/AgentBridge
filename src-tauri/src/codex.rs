@@ -1,5 +1,5 @@
 //! Manage only the fixed "agentbridge" HTTP entry via the Codex CLI.
-use serde::Serialize;
+use crate::mcp_client::{exact_endpoint, local_endpoint, Action, Registration};
 use serde_json::Value;
 use std::{
     env,
@@ -8,15 +8,6 @@ use std::{
     time::Duration,
 };
 use tokio::process::Command;
-
-#[derive(Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Registration {
-    Missing,
-    Registered,
-    DifferentPort,
-    Conflict,
-}
 
 fn command(path: &Path) -> Command {
     let mut cmd = Command::new(path);
@@ -67,14 +58,6 @@ fn classify(config: &Value, url: &str) -> Registration {
     {
         return Registration::Conflict;
     }
-    if transport["url"] == url {
-        return Registration::Registered;
-    }
-    let previous_port = transport["url"]
-        .as_str()
-        .and_then(|s| s.strip_prefix("http://127.0.0.1:"))
-        .and_then(|s| s.strip_suffix("/mcp"))
-        .and_then(|s| s.parse::<u16>().ok());
     // mcp add replaces an existing entry. Do not drop credentials, filters or custom settings.
     let customized = config
         .as_object()
@@ -86,10 +69,17 @@ fn classify(config: &Value, url: &str) -> Registration {
                 && !v.is_null()
                 && !(k == "http_headers_helper_env_vars" && v.as_array().is_some_and(Vec::is_empty))
         });
-    if previous_port.is_some() && !customized {
-        Registration::DifferentPort
-    } else {
+    // Keep the old numeric URL manageable so an existing registration can be updated.
+    if customized
+        || !transport["url"]
+            .as_str()
+            .is_some_and(|s| local_endpoint(s) || exact_endpoint(s, "localhost"))
+    {
         Registration::Conflict
+    } else if transport["url"] == url {
+        Registration::Registered
+    } else {
+        Registration::DifferentPort
     }
 }
 
@@ -111,27 +101,35 @@ async fn inspect(cli: &Path, url: &str) -> Result<Registration, &'static str> {
 }
 
 #[tauri::command]
-pub async fn codex_mcp(port: u16, register: bool) -> Result<Registration, &'static str> {
+pub async fn codex_mcp(port: u16, action: Action) -> Result<Registration, &'static str> {
     if port == 0 {
         return Err("端口无效");
     }
-    let cli = find_cli()
-        .await
-        .ok_or("未找到 Codex CLI，请安装 Codex 或将 CLI 加入 PATH")?;
-    let url = format!("http://127.0.0.1:{port}/mcp");
+    let Some(cli) = find_cli().await else {
+        return Ok(Registration::Unavailable);
+    };
+    // Windows proxy exclusions may match literal localhost but not the 127.* wildcard in Codex.
+    let url = format!("http://localhost:{port}/mcp");
     let current = inspect(&cli, &url).await?;
-    if !register || !matches!(current, Registration::Missing | Registration::DifferentPort) {
-        return Ok(current);
-    }
     let mut cmd = command(&cli);
-    cmd.args(["mcp", "add", "agentbridge", "--url", &url]);
+    let expected = match (action, &current) {
+        (Action::Register, Registration::Missing | Registration::DifferentPort) => {
+            cmd.args(["mcp", "add", "agentbridge", "--url", &url]);
+            Registration::Registered
+        }
+        (Action::Remove, Registration::Registered | Registration::DifferentPort) => {
+            cmd.args(["mcp", "remove", "agentbridge"]);
+            Registration::Missing
+        }
+        _ => return Ok(current),
+    };
     if !run(cmd).await?.status.success() {
-        return Err("注册失败，请检查 Codex 配置写入权限");
+        return Err("未能修改 Codex 的 MCP 配置，请检查写入权限");
     }
-    if inspect(&cli, &url).await? != Registration::Registered {
-        return Err("未能确认注册结果，请重新检测");
+    if inspect(&cli, &url).await? != expected {
+        return Err("未能确认 Codex 配置，请重新检测");
     }
-    Ok(Registration::Registered)
+    Ok(expected)
 }
 
 #[cfg(test)]
@@ -141,17 +139,31 @@ mod tests {
 
     #[test]
     fn only_plain_agentbridge_urls_can_be_updated() {
-        let target = "http://127.0.0.1:12821/mcp";
+        let target = "http://localhost:12821/mcp";
         let mut cfg = json!({"name":"agentbridge","enabled":true,"transport":{"type":"streamable_http","url":target,"http_headers_helper_env_vars":[]}});
         assert_eq!(classify(&cfg, target), Registration::Registered);
-        cfg["transport"]["url"] = json!("http://127.0.0.1:12345/mcp");
-        assert_eq!(classify(&cfg, target), Registration::DifferentPort);
-        for url in ["https://example.org/mcp", "http://127.0.0.1:12345/other"] {
+        for url in [
+            "http://127.0.0.1:12821/mcp",
+            "http://127.0.0.1:12345/mcp",
+            "http://localhost:12345/mcp",
+        ] {
+            cfg["transport"]["url"] = json!(url);
+            assert_eq!(classify(&cfg, target), Registration::DifferentPort);
+        }
+        for url in [
+            "https://example.org/mcp",
+            "http://127.0.0.1:12345/other",
+            "http://localhost.example.org:12821/mcp",
+            "http://localhost:12821/mcp?custom=1",
+            "http://localhost:0/mcp",
+        ] {
             let mut other = cfg.clone();
             other["transport"]["url"] = json!(url);
             assert_eq!(classify(&other, target), Registration::Conflict);
         }
         cfg["transport"]["http_headers"] = json!({"x-custom":"value"});
+        assert_eq!(classify(&cfg, target), Registration::Conflict);
+        cfg["transport"]["url"] = json!(target);
         assert_eq!(classify(&cfg, target), Registration::Conflict);
         cfg["enabled"] = json!(false);
         assert_eq!(classify(&cfg, target), Registration::Conflict);
@@ -166,24 +178,32 @@ mod tests {
         assert!(home.ends_with("agentbridge-codex-test") && !home.join("config.toml").exists());
         tauri::async_runtime::block_on(async {
             assert_eq!(
-                codex_mcp(12821, false).await.unwrap(),
+                codex_mcp(12821, Action::Check).await.unwrap(),
                 Registration::Missing
             );
             assert_eq!(
-                codex_mcp(12821, true).await.unwrap(),
+                codex_mcp(12821, Action::Register).await.unwrap(),
                 Registration::Registered
             );
             assert_eq!(
-                codex_mcp(12822, false).await.unwrap(),
+                codex_mcp(12822, Action::Check).await.unwrap(),
                 Registration::DifferentPort
             );
             assert_eq!(
-                codex_mcp(12822, true).await.unwrap(),
+                codex_mcp(12822, Action::Register).await.unwrap(),
                 Registration::Registered
             );
             assert_eq!(
-                codex_mcp(12822, false).await.unwrap(),
+                codex_mcp(12822, Action::Check).await.unwrap(),
                 Registration::Registered
+            );
+            assert_eq!(
+                codex_mcp(12822, Action::Remove).await.unwrap(),
+                Registration::Missing
+            );
+            assert_eq!(
+                codex_mcp(12822, Action::Check).await.unwrap(),
+                Registration::Missing
             );
         });
     }

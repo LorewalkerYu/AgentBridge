@@ -1,14 +1,12 @@
 //! Loopback-only service. Message routes are for local applications.
 mod api;
 mod mcp;
+pub use mcp::McpTools;
 use std::{
     collections::HashMap,
     io,
     net::Ipv4Addr,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{atomic::Ordering, Arc, Mutex},
 };
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 
@@ -17,7 +15,7 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 #[derive(Default)]
 struct Workers {
     handles: Mutex<HashMap<String, JoinHandle<()>>>,
-    allow_create: AtomicBool,
+    tools: Mutex<McpTools>,
     creating: tokio::sync::Mutex<()>,
     stopping: tokio::sync::watch::Sender<bool>,
 }
@@ -35,13 +33,19 @@ impl Server {
         self.generation
     }
     pub async fn start(port: u16) -> io::Result<Self> {
+        Self::start_with_tools(port, McpTools::default()).await
+    }
+    pub async fn start_with_tools(port: u16, tools: McpTools) -> io::Result<Self> {
         let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
         let port = socket.local_addr()?.port();
         let (stop, wait) = oneshot::channel();
         use std::sync::atomic::AtomicU64;
         static STARTS: AtomicU64 = AtomicU64::new(0);
         let inbox = api::Inbox::default();
-        let workers = Arc::new(Workers::default());
+        let workers = Arc::new(Workers {
+            tools: Mutex::new(tools),
+            ..Workers::default()
+        });
         let app = api::router(inbox.clone(), workers.clone());
         let cache = inbox.clone();
         let task = tokio::spawn(async move {
@@ -76,7 +80,13 @@ impl Server {
             .lock()
             .unwrap()
             .enqueue(id, text, true)
-            .map_err(|_| "会话不可用、内容为空或队列已满")?;
+            .map_err(|e| {
+                if e == bridge_core::Error::ModelUnavailable {
+                    "默认模型不可用，请在会话配置中选择模型"
+                } else {
+                    "会话不可用、内容为空或队列已满"
+                }
+            })?;
         self.inbox.wake.notify_waiters();
         Ok(mid)
     }
@@ -100,9 +110,25 @@ impl Server {
             return Ok(());
         }
         let mut m = self.inbox.mailbox.lock().unwrap();
+        if action == "models" {
+            let allowed = serde_json::from_str(value.ok_or("缺少模型设置")?)
+                .map_err(|_| "模型设置格式错误")?;
+            return m.set_allowed_models(id, allowed).map_err(|e| {
+                if e == bridge_core::Error::Conflict {
+                    "正在切换模型，请稍后保存".into()
+                } else {
+                    "请连接会话并选择 WBC 返回的可用模型".into()
+                }
+            });
+        }
         if action == "verify_directory" {
-            m.verify_directory(id, true)
-                .map_err(|_| "请在会话空闲时核对目录")?;
+            m.verify_directory(id, true).map_err(|e| {
+                if e == bridge_core::Error::ModelUnavailable {
+                    "请先在会话配置中选择可用的默认模型"
+                } else {
+                    "请在会话空闲时核对目录"
+                }
+            })?;
             self.inbox.wake.notify_waiters();
             return Ok(());
         }
@@ -132,21 +158,25 @@ impl Server {
     pub fn connected(&self, id: &str) -> bool {
         self.inbox.mailbox.lock().unwrap().connected(id)
     }
+    pub fn session_counts(&self) -> (usize, usize) {
+        self.inbox.mailbox.lock().unwrap().session_counts()
+    }
     pub fn attach(
         &mut self,
         client: bridge_acp::Client,
         alias: &str,
         source: bridge_core::SessionSource,
+        allowed_models: Option<Vec<String>>,
     ) -> Result<(), &'static str> {
         self.workers
-            .attach(self.inbox.clone(), client, alias, source)
+            .attach(self.inbox.clone(), client, alias, source, allowed_models)
             .map(|_| ())
     }
-    pub fn set_mcp_creation(&self, allowed: bool) {
-        self.workers.allow_create.store(allowed, Ordering::Release);
+    pub fn mcp_tools(&self) -> McpTools {
+        self.workers.tools.lock().unwrap().clone()
     }
-    pub fn mcp_creation(&self) -> bool {
-        self.workers.allow_create.load(Ordering::Acquire)
+    pub fn set_mcp_tools(&self, tools: McpTools) {
+        *self.workers.tools.lock().unwrap() = tools;
     }
     pub async fn stop(self) -> io::Result<()> {
         self.workers.stopping.send_replace(true);
@@ -160,13 +190,24 @@ impl Server {
     }
 }
 
+fn finish_unsent(m: &mut bridge_core::Mailbox, mid: &str, reason: &'static str) {
+    if m.get(mid)
+        .is_ok_and(|msg| msg.status == bridge_core::StatusCode::Cancelling)
+    {
+        let _ = m.cancelled(mid);
+    } else {
+        m.failed(mid, reason)
+    }
+}
+
 impl Workers {
     fn attach(
         &self,
         inbox: api::Inbox,
-        mut client: bridge_acp::Client,
+        client: bridge_acp::Client,
         alias: &str,
         source: bridge_core::SessionSource,
+        allowed_models: Option<Vec<String>>,
     ) -> Result<Option<String>, &'static str> {
         let mut handles = self.handles.lock().unwrap();
         if *self.stopping.borrow() {
@@ -174,19 +215,82 @@ impl Workers {
         }
         let id = client.session().to_owned();
         let directory = client.directory().map(str::to_owned);
+        let models = bridge_core::SessionModels::new(
+            client.models().available.clone(),
+            client.models().current.clone(),
+            allowed_models,
+        );
         let verification = inbox
             .mailbox
             .lock()
             .unwrap()
-            .bind_project(&id, alias, source, directory.clone())
+            .bind_session(&id, alias, source, directory.clone(), Some(models))
             .map_err(|_| "会话或别名已存在，请检查后再试")?;
-        let session = id.clone();
-        let worker = tokio::spawn(async move {
+        let worker = Self::spawn_worker(inbox, client);
+        handles.retain(|_, worker| !worker.is_finished());
+        handles.insert(id, worker);
+        Ok(verification)
+    }
+
+    fn spawn_worker(inbox: api::Inbox, mut client: bridge_acp::Client) -> JoinHandle<()> {
+        let id = client.session().to_owned();
+        let directory = client.directory().map(str::to_owned);
+        tokio::spawn(async move {
             loop {
                 // Subscribe before checking the queue so a concurrent submission cannot be lost.
                 let wake = inbox.wake.notified();
+                let pending = inbox.mailbox.lock().unwrap().pending_model(&id);
+                if let Some(model) = pending {
+                    let selected = client.select_model(&model).await;
+                    let mut m = inbox.mailbox.lock().unwrap();
+                    if selected.is_ok() {
+                        m.refresh_models(
+                            &id,
+                            client.models().available.clone(),
+                            client.models().current.clone(),
+                        );
+                    }
+                    m.finish_model_change(&id, selected.is_ok());
+                    if selected.as_ref().is_err_and(connection_failed) {
+                        m.disconnect(&id);
+                        return;
+                    }
+                    continue;
+                }
                 let work = inbox.mailbox.lock().unwrap().claim(&id);
                 if let Some((mid, text, cancel)) = work {
+                    let model = {
+                        let mut m = inbox.mailbox.lock().unwrap();
+                        match m.dispatch_model(&id, &mid) {
+                            Ok(model) => model,
+                            Err(_) => {
+                                finish_unsent(&mut m, &mid, "model_unavailable");
+                                continue;
+                            }
+                        }
+                    };
+                    let selected = client.select_model(&model).await;
+                    {
+                        let mut m = inbox.mailbox.lock().unwrap();
+                        if let Err(e) = selected {
+                            finish_unsent(&mut m, &mid, "model_selection_failed");
+                            if connection_failed(&e) {
+                                m.disconnect(&id);
+                                return;
+                            }
+                            continue;
+                        }
+                        m.refresh_models(
+                            &id,
+                            client.models().available.clone(),
+                            client.models().current.clone(),
+                        );
+                        if m.dispatch_model(&id, &mid).as_deref() != Ok(model.as_str()) {
+                            finish_unsent(&mut m, &mid, "model_unavailable");
+                            continue;
+                        }
+                    }
+                    let activity = || inbox.mailbox.lock().unwrap().activity(&mid);
                     let permission =
                         |params, tx| inbox.mailbox.lock().unwrap().permission(&mid, params, tx);
                     let outcome = client
@@ -194,6 +298,7 @@ impl Workers {
                             text,
                             bridge_acp::Control {
                                 cancel,
+                                activity: &activity,
                                 permission: &permission,
                             },
                         )
@@ -231,7 +336,13 @@ impl Workers {
                             bridge_acp::Client::connect(id.clone(), directory.as_deref()).await
                         {
                             client = next;
-                            inbox.mailbox.lock().unwrap().retry(&id, 0);
+                            let mut m = inbox.mailbox.lock().unwrap();
+                            m.refresh_models(
+                                &id,
+                                client.models().available.clone(),
+                                client.models().current.clone(),
+                            );
+                            m.retry(&id, 0);
                             restored = true;
                             break;
                         }
@@ -243,11 +354,12 @@ impl Workers {
             }
             // No automatic resend after an ambiguous transport failure.
             inbox.mailbox.lock().unwrap().disconnect(&id);
-        });
-        handles.retain(|_, worker| !worker.is_finished());
-        handles.insert(session, worker);
-        Ok(verification)
+        })
     }
+}
+
+fn connection_failed(e: &io::Error) -> bool {
+    !matches!(e.kind(), io::ErrorKind::Other | io::ErrorKind::InvalidData)
 }
 
 #[tokio::test]
@@ -286,4 +398,27 @@ async fn health_over_loopback() {
     assert!(response.starts_with("HTTP/1.1 200 "));
     assert_eq!(response.split_once("\r\n\r\n").unwrap().1, "AgentBridge OK");
     server.stop().await.unwrap();
+}
+#[test]
+fn cancelled_during_model_selection_never_becomes_a_prompt() {
+    let mut m = bridge_core::Mailbox::default();
+    let models = bridge_core::SessionModels::new(vec!["hy4.1-flash".into()], None, None);
+    m.bind_session(
+        "s",
+        "alias",
+        bridge_core::SessionSource::Manual,
+        None,
+        Some(models),
+    )
+    .unwrap();
+    let mid = m.submit("s", "task").unwrap();
+    let (_, _, _cancel) = m.claim("s").unwrap();
+    assert!(m.dispatch_model("s", &mid).is_ok());
+    m.cancel(&mid).unwrap();
+    assert!(m.dispatch_model("s", &mid).is_err());
+    finish_unsent(&mut m, &mid, "model_selection_failed");
+    assert_eq!(
+        m.get(&mid).unwrap().status,
+        bridge_core::StatusCode::Cancelled
+    );
 }

@@ -167,3 +167,43 @@ async fn cancellation_does_not_release_next_before_confirmation() {
     m.cancelled(&id).unwrap();
     assert_eq!(m.claim("s").unwrap().1, "next");
 }
+#[tokio::test]
+async fn rest_model_respects_desktop_preferences() {
+    let inbox = Inbox::default();
+    let catalog =
+        bridge_core::SessionModels::new(vec!["auto".into(), "hy4.1-flash".into()], None, None);
+    inbox
+        .mailbox
+        .lock()
+        .unwrap()
+        .bind_session(
+            "s",
+            "a",
+            bridge_core::SessionSource::Manual,
+            None,
+            Some(catalog),
+        )
+        .unwrap();
+    let app = router(inbox.clone());
+    let request = json!({"session":"a","message":"test","model":"auto"});
+    call(&app, "/messages", Some(request.clone()), Http::FORBIDDEN).await;
+    let result = call(
+        &app,
+        "/messages",
+        Some(json!({"session":"a","message":"test"})),
+        Http::ACCEPTED,
+    )
+    .await;
+    let id = result["id"].as_str().unwrap();
+    assert_eq!(
+        call(&app, &format!("/messages/{id}"), None, Http::OK).await["model"],
+        "hy4.1-flash"
+    );
+    inbox
+        .mailbox
+        .lock()
+        .unwrap()
+        .set_allowed_models("s", vec!["auto".into()])
+        .unwrap();
+    call(&app, "/messages", Some(request), Http::ACCEPTED).await;
+}

@@ -1,57 +1,78 @@
-﻿import { defineStore } from 'pinia'
+import { defineStore } from 'pinia'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 
 interface Status { port: number | null; version: string }
-type CodexStatus = 'missing' | 'different_port' | 'registered' | 'conflict'
-const codexLabels = {
-  registered: '已配置', missing: '未配置', different_port: '需更新地址', conflict: '需检查配置',
+export const clientNames = { codex: 'Codex', antigravity: 'Antigravity' }
+export type ClientId = keyof typeof clientNames
+export const clientIds = Object.keys(clientNames) as ClientId[]
+export const clientLabels = {
+  registered: '已配置', missing: '未配置', different_port: '需更新地址',
+  conflict: '自定义配置', unavailable: '未检测到',
 }
+type Registration = keyof typeof clientLabels
+type Operation = 'check' | 'register' | 'remove'
+function clientState(id: ClientId) {
+  return {
+    status: null as Registration | null, pending: null as Operation | null,
+    error: '', auto: localStorage.getItem(id + 'AutoRegister') === 'true', request: 0,
+  }
+}
+
 export const useBridge = defineStore('bridge', {
   state: () => ({
     status: null as Status | null, busy: false, error: '',
-    codex: null as CodexStatus | null, codexBusy: false, codexError: '',
-    autoRegister: localStorage.getItem('codexAutoRegister') === 'true',
-    codexRequest: 0,
+    clients: { codex: clientState('codex'), antigravity: clientState('antigravity') },
   }),
   getters: {
-    codexLabel: state => state.codexBusy ? '检测中…' : state.codex ? codexLabels[state.codex]
-      : state.codexError ? '检测失败' : '未检测',
+    writing: state => Object.values(state.clients).some(c => c.pending && c.pending !== 'check'),
   },
   actions: {
-    async checkCodex(port: number, register = false) {
-      if (!isTauri()) return
-      // An earlier read can finish after a port change or an explicit registration.
-      const request = ++this.codexRequest
-      this.codexBusy = true
-      this.codexError = ''
+    refreshClients(port: number) {
+      for (const id of clientIds) void this.configure(id, port, 'check')
+    },
+    setAuto(id: ClientId, enabled: boolean) {
       try {
-        const status = await invoke<CodexStatus>('codex_mcp', { port, register })
-        if (request === this.codexRequest) this.codex = status
-      } catch (err) {
-        if (request !== this.codexRequest) return
-        this.codex = null
-        this.codexError = String(err)
-      } finally {
-        if (request === this.codexRequest) this.codexBusy = false
+        localStorage.setItem(id + 'AutoRegister', String(enabled))
+        this.clients[id].auto = enabled
+        return true
+      } catch {
+        this.clients[id].error = '无法保存自动接入设置'
+        return false
       }
     },
-    setAutoRegister(enabled: boolean) {
+    async configure(id: ClientId, port: number, action: Operation) {
+      const client = this.clients[id]
+      if (!isTauri() || (client.pending && client.pending !== 'check')) return
+      // Disable automatic re-registration before removing the client, even across restarts.
+      if (action === 'remove' && client.auto && !this.setAuto(id, false)) return
+      const request = ++client.request
+      client.pending = action
+      client.error = ''
       try {
-        localStorage.setItem('codexAutoRegister', String(enabled))
-        this.autoRegister = enabled
-      } catch { this.codexError = '无法保存自动注册设置' }
+        const status = await invoke<Registration>(id + '_mcp', { port, action })
+        if (request === client.request) client.status = status
+      } catch (err) {
+        if (request !== client.request) return
+        client.status = null
+        client.error = String(err)
+      } finally {
+        if (request === client.request) client.pending = null
+      }
     },
     async sync(port?: number | null) {
-      if (this.busy) return
+      if (this.busy || this.writing) return
       if (!isTauri()) { this.error = '浏览器预览模式。请从桌面应用管理本机服务。'; return }
       this.busy = true
       this.error = ''
       try {
         this.status = port === undefined ? await invoke<Status>('bridge_status')
           : await invoke<Status>('set_service', { port })
-        if (port && this.status.port && this.autoRegister) {
-          await this.checkCodex(this.status.port, true)
-          if (this.codex !== 'registered') this.error = 'Codex 自动配置未完成，请在左侧「控制端」中点击 Codex 查看详情。'
+        const runningPort = this.status.port
+        if (port && runningPort) {
+          const auto = clientIds.filter(id => this.clients[id].auto)
+          await Promise.all(auto.map(id => this.configure(id, runningPort, 'register')))
+          const failed = auto.filter(id => this.clients[id].status !== 'registered')
+          if (failed.length) this.error = failed.map(id => clientNames[id]).join('、') + ' 自动接入未完成，请在「MCP 服务器 → 快速接入」查看详情。'
         }
       } catch (err) { this.error = String(err) }
       finally { this.busy = false }

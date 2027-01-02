@@ -16,7 +16,7 @@ checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
 
 [[package]]
 name = "agentbridge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bridge-acp",
  "bridge-core",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-acp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "tokio",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bridge-acp",

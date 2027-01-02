@@ -42,6 +42,46 @@ pub struct Client {
     sid: String,
     seq: u64,
     directory: Option<String>,
+    models: Models,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct Models {
+    pub current: Option<String>,
+    pub available: Vec<String>,
+}
+
+impl Models {
+    fn parse(body: &Value) -> Self {
+        let models = &body["models"];
+        let config = body["configOptions"]
+            .as_array()
+            .and_then(|options| options.iter().find(|item| item["id"] == "model"));
+        let current = models["currentModelId"]
+            .as_str()
+            .or_else(|| config.and_then(|c| c["currentValue"].as_str()))
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let mut available = Vec::new();
+        let items = models["availableModels"]
+            .as_array()
+            .or_else(|| config.and_then(|c| c["options"].as_array()));
+        for entry in items.into_iter().flatten() {
+            if let Some(id) = entry["modelId"]
+                .as_str()
+                .or_else(|| entry["value"].as_str())
+            {
+                if !id.trim().is_empty()
+                    && id.len() <= 256
+                    && !id.chars().any(char::is_control)
+                    && !available.iter().any(|v| v == id)
+                {
+                    available.push(id.to_owned());
+                }
+            }
+        }
+        Self { current, available }
+    }
 }
 
 // WBC selects its IDE window before session/new or session/load. It compares
@@ -90,6 +130,35 @@ pub fn normalize_directory(input: &str) -> Result<String, &'static str> {
 }
 
 impl Client {
+    pub fn models(&self) -> &Models {
+        &self.models
+    }
+
+    // Reassert the selected model for each turn. A user can also change it in WBC.
+    pub async fn select_model(&mut self, model: &str) -> io::Result<()> {
+        if !self.models.available.iter().any(|id| id == model) {
+            return Err(io::Error::other("model unavailable"));
+        }
+        let params = json!({"sessionId":self.sid,"configId":"model","value":model});
+        let (result, _) = timeout(
+            Duration::from_secs(20),
+            self.call("session/set_config_option", params),
+        )
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)??;
+        let updated = Models::parse(&result);
+        if result["sessionId"] != self.sid
+            || updated.current.as_deref() != Some(model)
+            || !updated.available.iter().any(|id| id == model)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WBC did not confirm model",
+            ));
+        }
+        self.models = updated;
+        Ok(())
+    }
     pub fn directory(&self) -> Option<&str> {
         self.directory.as_deref()
     }
@@ -131,6 +200,7 @@ impl Client {
             sid: String::new(),
             seq: 0,
             directory,
+            models: Models::default(),
         };
         let init = json!({"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"AgentBridge","version":env!("CARGO_PKG_VERSION")}});
         let (info, _) = timeout(Duration::from_secs(30), client.call("initialize", init))
@@ -152,6 +222,7 @@ impl Client {
         let sid = created["sessionId"].as_str().ok_or("IDE 未返回会话 ID")?;
         Self::validate_id(sid)?;
         client.sid = sid.to_owned();
+        client.models = Models::parse(&created);
         Ok(client)
     }
     pub async fn connect(sid: String, directory: Option<&str>) -> Result<Self, &'static str> {
@@ -170,6 +241,7 @@ impl Client {
         if loaded.get("sessionId").is_some_and(|id| id != &client.sid) {
             return Err("返回的会话 ID 不匹配");
         }
+        client.models = Models::parse(&loaded);
         Ok(client)
     }
     async fn call(&mut self, method: &str, params: Value) -> io::Result<(Value, String)> {
@@ -260,6 +332,7 @@ fn directory_query_completed(update: &Value) -> bool {
 
 pub struct Control<'a> {
     pub cancel: oneshot::Receiver<()>,
+    pub activity: &'a (dyn Fn() + Sync),
     pub permission: &'a (dyn Fn(Value, oneshot::Sender<String>) -> bool + Sync),
 }
 async fn exchange(
@@ -336,6 +409,9 @@ async fn exchange(
             }
             if event == "session/update" && p["sessionId"] == sid && !cancelling {
                 deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+                if let Some(c) = &control {
+                    (c.activity)();
+                }
                 reply.ran_directory_query |= directory_query_completed(&p["update"]);
             }
             let u = &p["update"];

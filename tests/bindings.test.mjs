@@ -26,3 +26,9 @@ test('connection state and message history are excluded, source survives reload 
     assert.equal(renamed.source, source)
   }
 })
+test('session preferences keep default order and exclude live models and approvals',()=>{
+  const stored={id:'a',alias:'demo',source:'manual',allowedModels:['b','a']}
+  const live={...stored,models:{available:['a','b','c'],current:'c'},messages:[{approval:{id:'secret'}}]}
+  assert.deepEqual(bindingOf(live),stored)
+  assert.deepEqual(bindingOf(JSON.parse(JSON.stringify(bindingOf(live)))),stored)
+})

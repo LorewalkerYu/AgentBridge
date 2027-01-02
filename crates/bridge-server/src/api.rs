@@ -45,6 +45,7 @@ pub(super) fn router(inbox: Inbox, workers: Arc<super::Workers>) -> Router {
 }
 fn status(e: Error) -> Http {
     match e {
+        Error::ModelUnavailable => Http::FORBIDDEN,
         Error::Invalid => Http::BAD_REQUEST,
         Error::NotFound => Http::NOT_FOUND,
         Error::Conflict => Http::CONFLICT,
@@ -58,6 +59,7 @@ struct Submit {
     session: String,
     message: String,
     cwd: Option<String>,
+    model: Option<String>,
 }
 async fn submit(
     State(inbox): State<Inbox>,
@@ -76,7 +78,7 @@ async fn submit(
             .map_err(|_| Http::CONFLICT)?;
     }
     let id = mailbox
-        .submit(&input.session, &input.message)
+        .submit_model(&input.session, &input.message, input.model.as_deref())
         .map_err(status)?;
     inbox.wake.notify_waiters();
     Ok((Http::ACCEPTED, Json(json!({"id":id}))))
@@ -84,11 +86,26 @@ async fn submit(
 async fn query(State(inbox): State<Inbox>, Path(id): Path<String>) -> Result<Response, Http> {
     let inbox = inbox.mailbox.lock().unwrap();
     let m = inbox.get(&id).map_err(status)?;
-    Ok(Json(message_view(m)).into_response())
+    Ok(Json(message_view(m, inbox.blocking_approval(m))).into_response())
 }
-pub(super) fn message_view(m: &bridge_core::Message) -> serde_json::Value {
+pub(super) fn message_view(
+    m: &bridge_core::Message,
+    blocked_by: Option<&str>,
+) -> serde_json::Value {
     // Desktop history also holds the request and its origin; keep those out of HTTP responses.
     let mut result = json!({"id":m.id,"status":m.status,"reply":m.reply,"ack":m.ack});
+    if let Some(id) = blocked_by {
+        result["blockedByApproval"] = json!(id)
+    }
+    if let Some(model) = &m.model {
+        result["model"] = json!(model)
+    }
+    if matches!(
+        m.status,
+        bridge_core::StatusCode::Running | bridge_core::StatusCode::PendingApproval
+    ) {
+        result["lastActivity"] = json!(m.last_activity);
+    }
     if let Some(a) = &m.approval {
         result["approval"] = a.clone()
     }

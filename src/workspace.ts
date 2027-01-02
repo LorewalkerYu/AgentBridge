@@ -1,14 +1,18 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
-import { invoke } from '@tauri-apps/api/core'
+import { invoke, isTauri } from '@tauri-apps/api/core'
 import { useBridge } from './bridge'
 import { bindingOf, type Binding, type DirectoryStatus } from './bindings'
 
 export const labels = { queued:'排队中', running:'回复中', completed:'已完成', failed:'通信失败', cancelled:'已取消', cancelling:'取消中', pending_approval:'等待审批' }
-interface Message {
+export interface Message {
+  lastActivity?:number; model?:string
+  approval?:{id:string;request:{title?:string;rawInput?:{command?:string}};options:{optionId:string;name?:string}[]}
   id:string; text:string; reply:string|null; status:keyof typeof labels
   problem?:string; manual:boolean; directoryCheck?:boolean; ack:boolean; sent:number; ended:number|null
 }
+export interface Catalog {available:string[]; allowed:string[]; current?:string; mcpDefault?:string|null; change?:{model:string}}
 interface Live extends Binding {
+  models?:Catalog
   retry:number; connected:boolean; paused:boolean; messages:Message[]
   cwdStatus:DirectoryStatus; reportedCwd?:string; verificationId?:string
 }
@@ -17,6 +21,7 @@ export interface Session extends Live { busy:boolean; running?:Message; queued:M
 
 export function workspace() {
   const bridge = useBridge()
+  const tray = ref(false)
   const port = ref(Number(localStorage.getItem('port')) || 12821)
   const bindings = ref<Binding[]>([])
   const error = ref('')
@@ -29,14 +34,14 @@ export function workspace() {
   }, {deep:true})
   const active = computed(()=>bridge.status?.port != null)
   watch(() => bridge.status && (bridge.status.port ?? port.value), current => {
-    if (current) void bridge.checkCodex(current)
+    if (current) void bridge.refreshClients(current)
   })
   const state = shallowRef<Snapshot>()
   const busy = ref(new Set<string>())
   const sessions = computed<Session[]>(()=> bindings.value.map(b=>{
     const live = state.value?.sessions.find(s=>s.id===b.id)
     const messages = live?.messages || []
-    return {...b, messages,retry:live?.retry??0, connected:!!live?.connected, paused:!!live?.paused, busy:busy.value.has(b.id),
+    return {...b, models:live?.connected ? live.models : undefined, messages,retry:live?.retry??0, connected:!!live?.connected, paused:!!live?.paused, busy:busy.value.has(b.id)||!!live?.models?.change,
       cwdStatus:live?.connected ? live.cwdStatus ?? 'unknown' : b.cwd ? 'specified' : 'unknown',
       reportedCwd:live?.connected ? live.reportedCwd : undefined,
       verificationId:live?.verificationId,
@@ -62,6 +67,7 @@ export function workspace() {
   }
   onMounted(async()=>{
     timer=window.setInterval(refresh,750)
+    if (isTauri()) tray.value=await invoke<boolean>('tray_available').catch(()=>false)
     await bridge.sync()
     if (bridge.status?.port) port.value=bridge.status.port
     await refresh()
@@ -77,7 +83,7 @@ export function workspace() {
     if (busy.value.has(s.id)) return false
     busy.value.add(s.id); error.value=''
     try {
-      if(action==='connect') await invoke('connect_session',{id:s.id,alias:s.alias,source:s.source,cwd:s.cwd??null})
+      if(action==='connect') await invoke('connect_session',{id:s.id,alias:s.alias,source:s.source,cwd:s.cwd??null,allowedModels:s.allowedModels??null})
       else if(action==='send') await invoke('send_text',{id:s.id,text:value})
       else await invoke('control',{id:s.id,action,value:value??null})
       await refresh()
@@ -85,5 +91,5 @@ export function workspace() {
     } catch(e) {error.value=String(e);return false}
     finally {busy.value.delete(s.id)}
   }
-  return {bridge,bindings,active,sessions,port,toggle,action,error,state}
+  return {bridge,bindings,active,sessions,port,toggle,action,error,state,tray}
 }

@@ -17,6 +17,7 @@ pub enum Error {
     NotFound,
     Conflict,
     Full,
+    ModelUnavailable,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -43,7 +44,10 @@ pub struct Message {
     pub directory_check: bool,
     pub sent: u64,
     pub ended: Option<u64>,
-    #[serde(skip)]
+    pub model: Option<String>,
+    #[serde(rename = "lastActivity")]
+    pub last_activity: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub approval: Option<Value>,
     #[serde(skip)]
     choice: Option<oneshot::Sender<String>>,
@@ -129,7 +133,65 @@ fn same_directory(expected: &str, actual: &str) -> bool {
 }
 
 #[derive(Debug, Serialize)]
+pub struct SessionModels {
+    available: Vec<String>,
+    current: Option<String>,
+    #[serde(rename = "mcpDefault")]
+    mcp_default: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    change: Option<ModelChange>,
+    // The first entry is the user's default. Never promote the next entry on loss.
+    allowed: Vec<String>,
+}
+#[derive(Debug, Serialize)]
+struct ModelChange {
+    model: String,
+    #[serde(skip)]
+    reply: oneshot::Sender<Result<Value, Error>>,
+}
+impl SessionModels {
+    pub fn new(
+        available: Vec<String>,
+        current: Option<String>,
+        allowed: Option<Vec<String>>,
+    ) -> Self {
+        Self {
+            available,
+            current,
+            change: None,
+            mcp_default: None,
+            allowed: allowed
+                .unwrap_or_else(|| vec!["hy4.1-flash".into(), "hy4.1-flash-paid".into()]),
+        }
+    }
+    fn permitted(&self) -> Vec<&String> {
+        self.allowed
+            .iter()
+            .filter(|id| self.available.contains(id))
+            .collect()
+    }
+    fn mcp_model(&self) -> Option<&str> {
+        self.resolve(self.mcp_default.as_deref()).ok()
+    }
+    fn view(&self, id: &str) -> Value {
+        json!({"session":id,"allowedModels":self.permitted(),"defaultModel":self.mcp_model(),
+               "configuredDefaultModel":self.resolve(None).ok(),
+               "currentModel":self.current.as_ref().filter(|id|self.allowed.contains(id) && self.available.contains(id)),
+               "switching":self.change.is_some()})
+    }
+    fn resolve(&self, requested: Option<&str>) -> Result<&str, Error> {
+        let choice = requested.or_else(|| self.allowed.first().map(String::as_str));
+        self.allowed
+            .iter()
+            .find(|id| Some(id.as_str()) == choice && self.available.contains(id))
+            .map(String::as_str)
+            .ok_or(Error::ModelUnavailable)
+    }
+}
+
+#[derive(Debug, Serialize)]
 struct Session {
+    models: Option<SessionModels>,
     id: String,
     alias: String,
     source: SessionSource,
@@ -141,6 +203,12 @@ struct Session {
     messages: VecDeque<Message>,
 }
 impl Session {
+    fn pending_id(&self) -> Option<&str> {
+        self.messages
+            .iter()
+            .find(|m| m.status == StatusCode::PendingApproval)
+            .map(|m| m.id.as_str())
+    }
     fn matches(&self, name: &str) -> bool {
         self.id == name || self.alias == name
     }
@@ -160,6 +228,16 @@ pub struct Mailbox {
 }
 
 impl Mailbox {
+    /// Counts for the native tray, without serializing messages or session metadata.
+    pub fn session_counts(&self) -> (usize, usize) {
+        let connected = self.sessions.iter().filter(|s| s.connected);
+        let approvals = connected
+            .clone()
+            .filter(|s| s.pending_id().is_some())
+            .count();
+        (connected.count(), approvals)
+    }
+
     /// Expose routing metadata only, never the messages of other sessions.
     pub fn connected_sessions(&self) -> Vec<Value> {
         self.sessions
@@ -169,7 +247,10 @@ impl Mailbox {
                 json!({"id":s.id, "alias":s.alias, "source":s.source, "paused":s.paused,
                 "cwd":s.directory.cwd,"reportedCwd":s.directory.reported_cwd,
                 "cwdStatus":s.directory.cwd_status,"verificationId":s.directory.verification_id,
-                "busy":s.messages.iter().any(Message::active),
+                "allowedModels":s.models.as_ref().map(SessionModels::permitted),
+                "defaultModel":s.models.as_ref().and_then(SessionModels::mcp_model),
+                "approvalMessageId":s.pending_id(),
+                "busy":s.messages.iter().any(Message::active) || s.models.as_ref().is_some_and(|m|m.change.is_some()),
                 "queued":s.messages.iter().filter(|m| m.status == StatusCode::Queued).count()})
             })
             .collect()
@@ -195,6 +276,16 @@ impl Mailbox {
         source: SessionSource,
         cwd: Option<String>,
     ) -> Result<Option<String>, Error> {
+        self.bind_session(id, alias, source, cwd, None)
+    }
+    pub fn bind_session(
+        &mut self,
+        id: &str,
+        alias: &str,
+        source: SessionSource,
+        cwd: Option<String>,
+        models: Option<SessionModels>,
+    ) -> Result<Option<String>, Error> {
         if id.trim().is_empty() || alias.trim().is_empty() {
             return Err(Error::Invalid);
         }
@@ -217,6 +308,7 @@ impl Mailbox {
             s.alias = alias.into();
             s.source = source;
             s.directory = directory;
+            s.models = models;
             s.connected = true;
             s.retry = 0;
             s.paused = false;
@@ -225,6 +317,7 @@ impl Mailbox {
                 id: id.into(),
                 alias: alias.into(),
                 source,
+                models,
                 directory,
                 connected: true,
                 paused: false,
@@ -236,6 +329,16 @@ impl Mailbox {
         if scoped {
             match self.verify_directory(id, true) {
                 Ok(mid) => return Ok(Some(mid)),
+                // Keep the connection configurable when a saved default is unavailable.
+                Err(Error::ModelUnavailable) => {
+                    self.sessions
+                        .iter_mut()
+                        .find(|s| s.id == id)
+                        .unwrap()
+                        .directory
+                        .reset();
+                    return Ok(None);
+                }
                 Err(e) => {
                     self.disconnect(id);
                     return Err(e);
@@ -243,6 +346,137 @@ impl Mailbox {
             }
         }
         Ok(None)
+    }
+
+    pub fn list_models(&self, target: &str) -> Result<Value, Error> {
+        let s = self
+            .sessions
+            .iter()
+            .find(|s| s.connected && s.matches(target))
+            .ok_or(Error::NotFound)?;
+        Ok(s.models
+            .as_ref()
+            .ok_or(Error::ModelUnavailable)?
+            .view(&s.id))
+    }
+
+    pub fn request_model(
+        &mut self,
+        target: &str,
+        model: &str,
+    ) -> Result<oneshot::Receiver<Result<Value, Error>>, Error> {
+        let s = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.connected && s.matches(target))
+            .ok_or(Error::NotFound)?;
+        let models = s.models.as_mut().ok_or(Error::ModelUnavailable)?;
+        models.resolve(Some(model))?;
+        if models.change.is_some()
+            || s.messages
+                .iter()
+                .any(|m| m.active() || m.status == StatusCode::Queued)
+        {
+            return Err(Error::Conflict);
+        }
+        let (reply, rx) = oneshot::channel();
+        models.change = Some(ModelChange {
+            model: model.into(),
+            reply,
+        });
+        self.revision += 1;
+        Ok(rx)
+    }
+
+    // The session worker owns the ACP transport. Keep the reservation until
+    // it receives a response, even if the HTTP caller goes away.
+    pub fn pending_model(&self, id: &str) -> Option<String> {
+        self.sessions
+            .iter()
+            .find(|s| s.id == id && s.connected)?
+            .models
+            .as_ref()?
+            .change
+            .as_ref()
+            .map(|c| c.model.clone())
+    }
+
+    pub fn finish_model_change(&mut self, id: &str, confirmed: bool) {
+        let Some(models) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id && s.connected)
+            .and_then(|s| s.models.as_mut())
+        else {
+            return;
+        };
+        let Some(change) = models.change.take() else {
+            return;
+        };
+        let result = if confirmed
+            && models.current.as_ref() == Some(&change.model)
+            && models.resolve(Some(&change.model)).is_ok()
+        {
+            models.mcp_default = Some(change.model).filter(|id| Some(id) != models.allowed.first());
+            Ok(models.view(id))
+        } else {
+            Err(Error::ModelUnavailable)
+        };
+        self.revision += 1;
+        let _ = change.reply.send(result);
+    }
+
+    pub fn set_allowed_models(&mut self, id: &str, allowed: Vec<String>) -> Result<(), Error> {
+        let models = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id && s.connected)
+            .and_then(|s| s.models.as_mut())
+            .ok_or(Error::NotFound)?;
+        if models.change.is_some() {
+            return Err(Error::Conflict);
+        }
+        if allowed.is_empty()
+            || allowed
+                .iter()
+                .enumerate()
+                .any(|(i, v)| !models.available.contains(v) || allowed[..i].contains(v))
+        {
+            return Err(Error::ModelUnavailable);
+        }
+        models.allowed = allowed;
+        models.mcp_default = None;
+        self.revision += 1;
+        Ok(())
+    }
+
+    pub fn refresh_models(&mut self, id: &str, available: Vec<String>, current: Option<String>) {
+        if let Some(models) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .and_then(|s| s.models.as_mut())
+        {
+            models.available = available;
+            models.current = current;
+            self.revision += 1;
+        }
+    }
+
+    // Recheck queued choices before selection and once more before sending the prompt.
+    pub fn dispatch_model(&self, id: &str, mid: &str) -> Result<String, Error> {
+        let session = self
+            .sessions
+            .iter()
+            .find(|s| s.id == id && s.connected)
+            .ok_or(Error::NotFound)?;
+        let m = session
+            .messages
+            .iter()
+            .find(|m| m.id == mid && m.status == StatusCode::Running)
+            .ok_or(Error::Conflict)?;
+        let models = session.models.as_ref().ok_or(Error::ModelUnavailable)?;
+        models.resolve(m.model.as_deref()).map(str::to_owned)
     }
 
     pub fn verify_directory(&mut self, target: &str, manual: bool) -> Result<String, Error> {
@@ -257,7 +491,7 @@ impl Mailbox {
         {
             return Err(Error::Conflict);
         }
-        let mid = self.enqueue_inner(target, DIRECTORY_QUERY, manual, true)?;
+        let mid = self.enqueue_inner(target, DIRECTORY_QUERY, manual, true, None)?;
         let dir = &mut self.sessions[i].directory;
         dir.reported_cwd = None;
         dir.verification_id = Some(mid.clone());
@@ -295,7 +529,29 @@ impl Mailbox {
         self.enqueue(target, body, false)
     }
     pub fn enqueue(&mut self, target: &str, body: &str, manual: bool) -> Result<String, Error> {
-        self.enqueue_inner(target, body, manual, false)
+        self.enqueue_inner(target, body, manual, false, None)
+    }
+    pub fn submit_mcp(
+        &mut self,
+        target: &str,
+        body: &str,
+        requested: Option<&str>,
+    ) -> Result<String, Error> {
+        let selected = self
+            .sessions
+            .iter()
+            .find(|s| s.matches(target))
+            .and_then(|s| s.models.as_ref())
+            .and_then(|m| m.mcp_default.clone());
+        self.submit_model(target, body, requested.or(selected.as_deref()))
+    }
+    pub fn submit_model(
+        &mut self,
+        target: &str,
+        body: &str,
+        model: Option<&str>,
+    ) -> Result<String, Error> {
+        self.enqueue_inner(target, body, false, false, model)
     }
     fn enqueue_inner(
         &mut self,
@@ -303,6 +559,7 @@ impl Mailbox {
         body: &str,
         manual: bool,
         verify: bool,
+        requested: Option<&str>,
     ) -> Result<String, Error> {
         if target.trim().is_empty() || body.trim().is_empty() {
             return Err(Error::Invalid);
@@ -315,6 +572,12 @@ impl Mailbox {
         if !self.sessions[index].connected || (!verify && !self.sessions[index].directory.ready()) {
             return Err(Error::Conflict);
         }
+        let model = match &self.sessions[index].models {
+            Some(models) if models.change.is_some() => return Err(Error::Conflict),
+            Some(models) => Some(models.resolve(requested)?.to_owned()),
+            None if requested.is_none() => None,
+            None => return Err(Error::ModelUnavailable),
+        };
         let budget = MAX_TOTAL_BYTES
             .checked_sub(body.len() as u64)
             .ok_or(Error::Full)?;
@@ -348,6 +611,8 @@ impl Mailbox {
             directory_check: verify,
             sent: now(),
             ended: None,
+            model,
+            last_activity: None,
             approval: None,
             choice: None,
             cancel: None,
@@ -369,6 +634,7 @@ impl Mailbox {
         if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
             self.revision += 1;
             s.connected = false;
+            s.models = None;
             s.directory.reset();
             s.retry = 0;
             s.paused = false;
@@ -397,8 +663,19 @@ impl Mailbox {
                     || session.directory.verification_id.as_ref() == Some(&m.id))
         })?;
         m.status = StatusCode::Running;
+        m.last_activity = Some(now());
         self.revision += 1;
         Some((m.id.clone(), m.text.clone()))
+    }
+
+    pub fn blocking_approval(&self, message: &Message) -> Option<&str> {
+        if message.status != StatusCode::Queued {
+            return None;
+        }
+        self.sessions
+            .iter()
+            .find(|s| s.messages.iter().any(|m| m.id == message.id))?
+            .pending_id()
     }
 
     pub fn get(&self, id: &str) -> Result<&Message, Error> {
@@ -571,6 +848,10 @@ impl Mailbox {
         if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
             s.connected = attempt == 0;
             s.retry = attempt;
+            if let Some(models) = s.models.as_mut() {
+                models.change = None;
+                models.mcp_default = None;
+            }
             if s.directory.cwd_status != DirectoryStatus::Checking {
                 s.directory.reset();
             }
@@ -590,6 +871,17 @@ impl Mailbox {
         self.get_mut(&mid).ok()?.cancel = Some(tx);
         Some((mid, text, rx))
     }
+    pub fn activity(&mut self, mid: &str) {
+        let ts = now();
+        if let Ok(m) = self.get_mut(mid) {
+            if m.status == StatusCode::Running
+                && ts.saturating_sub(m.last_activity.unwrap_or(0)) >= 3000
+            {
+                m.last_activity = Some(ts);
+                self.revision += 1;
+            }
+        }
+    }
     pub fn permission(&mut self, mid: &str, p: Value, choice: oneshot::Sender<String>) -> bool {
         let Ok(m) = self.get_mut(mid) else {
             return false;
@@ -600,13 +892,17 @@ impl Mailbox {
         let Some(opts) = p["options"].as_array() else {
             return false;
         };
+        let mut ids = std::collections::HashSet::new();
         if opts.is_empty()
-            || opts
-                .iter()
-                .any(|o| o["optionId"].as_str().is_none_or(str::is_empty))
+            || !opts.iter().all(|o| {
+                o["optionId"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty() && ids.insert(id))
+            })
         {
             return false;
         }
+        m.last_activity = Some(now());
         m.approval = Some(
             json!({"id":uuid::Uuid::new_v4().to_string(),"request":p["toolCall"],"options":opts}),
         );
@@ -638,6 +934,7 @@ impl Mailbox {
             .map_err(|_| Error::Conflict)?;
         m.approval = None;
         m.status = StatusCode::Running;
+        m.last_activity = Some(now());
         self.revision += 1;
         Ok(())
     }
@@ -712,4 +1009,29 @@ fn cleanup_under_pressure() {
     assert!(m.get(&ids[1]).is_err());
     assert!(!m.trim_to(0));
     assert!(m.get(&ids[2]).is_ok());
+}
+#[test]
+fn missing_default_never_falls_back_to_paid() {
+    let mut m = Mailbox::default();
+    let paid = "hy4.1-flash-paid".to_string();
+    let policy = SessionModels::new(vec![paid.clone()], Some(paid.clone()), None);
+    let verification = m
+        .bind_session(
+            "s",
+            "a",
+            SessionSource::Manual,
+            Some("project".into()),
+            Some(policy),
+        )
+        .unwrap();
+    assert!(verification.is_none());
+    assert_eq!(m.verify_directory("a", true), Err(Error::ModelUnavailable));
+    assert_eq!(m.connected_sessions()[0]["cwdStatus"], "specified");
+    assert!(m.connected_sessions()[0]["defaultModel"].is_null());
+    m.set_allowed_models("s", vec![paid.clone()]).unwrap();
+    let mid = m.verify_directory("s", true).unwrap();
+    assert_eq!(m.get(&mid).unwrap().model.as_ref(), Some(&paid));
+    m.refresh_models("s", vec![], None);
+    m.claim("s").unwrap();
+    assert_eq!(m.dispatch_model("s", &mid), Err(Error::ModelUnavailable));
 }

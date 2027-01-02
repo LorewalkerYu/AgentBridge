@@ -212,6 +212,7 @@ async fn explicit_choice_is_correlated_to_permission_rpc() {
         json!({}),
         "s1",
         Some(Control {
+            activity: &|| {},
             cancel,
             permission: &choice,
         }),
@@ -237,6 +238,7 @@ async fn cancel_notification_is_scoped_to_session() {
         json!({}),
         "s1",
         Some(Control {
+            activity: &|| {},
             cancel,
             permission: &|_, _| false,
         }),
@@ -272,4 +274,48 @@ async fn response_deadlines_use_session_activity() {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert_eq!(start.elapsed(), Duration::from_secs(secs));
     }
+}
+#[test]
+fn models_from_wbc_and_acp_config_options() {
+    let parsed = Models::parse(
+        &json!({"models":{"currentModelId":"a","availableModels":[{"modelId":"a"},{"modelId":"a"},{"modelId":""},{"modelId":"b"}]}}),
+    );
+    assert_eq!(parsed.available, ["a", "b"]);
+    assert_eq!(parsed.current.as_deref(), Some("a"));
+    let fallback = Models::parse(
+        &json!({"configOptions":[{"id":"model","currentValue":"c","options":[{"value":"c"}]}]}),
+    );
+    assert_eq!(fallback.available, ["c"]);
+    assert_eq!(fallback.current.as_deref(), Some("c"));
+    assert!(Models::parse(&json!({})).available.is_empty());
+}
+#[tokio::test]
+async fn activity_only_tracks_current_session_updates() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (_tx, cancel) = oneshot::channel();
+    let updates = AtomicUsize::new(0);
+    let input = format!(
+        "{}\n{}\n{}\n",
+        chunk("other", "text", "ignored"),
+        chunk("s1", "text", "hi"),
+        end()
+    );
+    exchange(
+        &mut input.as_bytes(),
+        &mut Vec::new(),
+        1,
+        "session/prompt",
+        json!({}),
+        "s1",
+        Some(Control {
+            cancel,
+            permission: &|_, _| false,
+            activity: &|| {
+                updates.fetch_add(1, Ordering::Relaxed);
+            },
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updates.load(Ordering::Relaxed), 1);
 }

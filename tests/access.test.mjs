@@ -63,3 +63,13 @@ test('clipboard denial yields a user-facing error', async () => {
   const problem = await copyAccessPrompt(12821, ready, async () => { throw Error('denied') })
   assert.match(problem, /剪贴板权限/)
 })
+test('clipboard only advertises available and allowed models, and requires a valid default',async()=>{
+  let text=''
+  const models={allowed:['hy4.1-flash','missing'],available:['hy4.1-flash','auto']}
+  await copyAccessPrompt(12821,{...ready,models},async prompt=>{text=prompt})
+  assert.match(text,/hy4\.1-flash/)
+  assert.doesNotMatch(text,/auto|missing/)
+  models.available=['auto']
+  const problem=await copyAccessPrompt(12821,{...ready,models},async()=>assert.fail('clipboard modified'))
+  assert.match(problem,/默认模型不可用/)
+})

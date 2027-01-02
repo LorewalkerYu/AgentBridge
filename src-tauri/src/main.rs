@@ -1,6 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-use tauri::Manager;
+mod antigravity;
 mod codex;
+mod mcp_client;
+mod tools;
+mod tray;
+
+#[tauri::command]
+fn tray_available(app: tauri::AppHandle) -> bool {
+    app.tray_by_id(tray::ID).is_some()
+}
 
 #[tauri::command]
 fn bridge_status(state: tauri::State<bridge_core::Bridge>) -> bridge_core::Status {
@@ -8,19 +16,6 @@ fn bridge_status(state: tauri::State<bridge_core::Bridge>) -> bridge_core::Statu
 }
 
 type Service = tauri::async_runtime::Mutex<Option<bridge_server::Server>>;
-
-#[tauri::command]
-async fn mcp_creation(
-    service: tauri::State<'_, Service>,
-    allow: Option<bool>,
-) -> Result<bool, String> {
-    let guard = service.lock().await;
-    let server = guard.as_ref().ok_or("请先启动服务")?;
-    if let Some(allowed) = allow {
-        server.set_mcp_creation(allowed);
-    }
-    Ok(server.mcp_creation())
-}
 
 #[tauri::command]
 fn normalize_directory(cwd: String) -> Result<String, &'static str> {
@@ -34,6 +29,7 @@ async fn connect_session(
     alias: String,
     source: bridge_core::SessionSource,
     cwd: Option<String>,
+    allowed_models: Option<Vec<String>>,
 ) -> Result<(), String> {
     let generation = {
         let guard = service.lock().await;
@@ -49,7 +45,9 @@ async fn connect_session(
         .as_mut()
         .filter(|s| s.generation() == generation)
         .ok_or("服务已停止或重启")?;
-    server.attach(client, &alias, source).map_err(String::from)
+    server
+        .attach(client, &alias, source, allowed_models)
+        .map_err(String::from)
 }
 
 #[tauri::command]
@@ -105,6 +103,7 @@ async fn control(
 
 #[tauri::command]
 async fn set_service(
+    app: tauri::AppHandle,
     state: tauri::State<'_, bridge_core::Bridge>,
     service: tauri::State<'_, Service>,
     port: Option<u16>,
@@ -112,7 +111,7 @@ async fn set_service(
     let mut running = service.lock().await;
     if let Some(port) = port {
         if running.is_none() {
-            let server = bridge_server::Server::start(port)
+            let server = bridge_server::Server::start_with_tools(port, tools::load(&app)?)
                 .await
                 .map_err(|e| e.to_string())?;
             state.set_port(Some(server.port));
@@ -128,18 +127,27 @@ async fn set_service(
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            tray::show_main(app);
         }))
         .manage(Service::new(None))
+        .manage(tray::CloseRequests::default())
         .manage(bridge_core::Bridge::default())
+        .setup(|app| {
+            // Without a working tray the close button must still exit normally.
+            if let Err(err) = tray::install(app) {
+                eprintln!("系统托盘不可用: {err}");
+            }
+            Ok(())
+        })
+        .on_window_event(tray::on_window_event)
         .invoke_handler(tauri::generate_handler![
             bridge_status,
+            tray_available,
+            tray::watch_close,
+            tray::close_main,
             codex::codex_mcp,
-            mcp_creation,
+            antigravity::antigravity_mcp,
+            tools::mcp_tools,
             set_service,
             normalize_directory,
             connect_session,

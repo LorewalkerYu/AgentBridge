@@ -6,7 +6,7 @@ function bottom(){ if(view.value) view.value.scrollTop = view.value.scrollHeight
 onMounted(() => { modal.value?.showModal(); bottom() })
 const props = defineProps<{
   title: string;
-  messages: { id: string; text: string; reply: string | null; status: string; manual: boolean; directoryCheck?: boolean }[];
+  messages: { id: string; text: string; reply: string | null; status: string; manual: boolean; model?:string; directoryCheck?: boolean }[];
   draft: string;
   connected: boolean;
   blocked?: string;
@@ -50,7 +50,7 @@ function onCancel() {
         <div class="bubble" :class="m.manual ? 'mine' : ''">
           <div class="meta" :class="m.manual ? 'right' : ''">
             <span class="who">{{ m.directoryCheck ? '核对工作目录' : m.manual ? '我' : '调用方' }}</span>
-            <span class="status">{{ m.status }}</span>
+            <span class="status">{{m.model}}　{{ m.status }}</span>
           </div>
           <p>{{ m.text }}</p>
         </div>
@@ -62,6 +62,7 @@ function onCancel() {
       </template>
     </div>
 
+    <div class="notice"><slot/></div>
     <footer class="compose">
       <textarea autofocus
         :value="draft"
@@ -162,6 +163,8 @@ dialog.chat::backdrop { background: rgba(20, 37, 65, 0.32); }
 }
 .meta.right { justify-content: flex-end; }
 .who { font-weight: 600; color: #1d3a3d; }
+.notice{margin:0 20px}
+.notice :deep(.task-notice){max-height:32vh}
 .pending {
   display: block;
   margin: -10px 0 14px;
